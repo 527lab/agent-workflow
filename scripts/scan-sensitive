@@ -3,9 +3,15 @@
 // scan-sensitive: scan every tracked file (contents and file names) for data
 // that must never be committed. Zero dependencies, Node.js >= 20.
 //
-// Usage: scan-sensitive [--denylist <file>] [--root <dir>]
+// Usage: scan-sensitive [--denylist <file>] [--root <dir>] [source options]
 //   SENSITIVE_DENYLIST   env var, one term per line, case-insensitive.
 //   --denylist <file>    same format, read from a file (terms are merged).
+// What is scanned (read from the git object database, never the working tree):
+//   (default)            every file in the index (what `git commit` would record)
+//   --history            every file version added by any commit reachable from HEAD
+//   --objects <rev>      every file version added by commits reachable from <rev>
+//     --exclude <rev>        ...except commits reachable from <rev> (repeatable)
+//     --exclude-remote <n>   ...except commits reachable from remote <n>'s tracking refs
 // Exit codes: 0 clean, 1 hits found, 2 usage error / fail closed.
 //
 // Output only ever contains file name, line number and rule name. It never
@@ -18,8 +24,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
 
 function ipv4Octets(m) {
   const o = m.split('.').map(Number);
@@ -37,7 +41,7 @@ function isPrivateOrCgnat(o) {
 }
 
 function hasPrivateIPv4(text) {
-  const re = /(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d]|\.\d)/g;
+  const re = /(?<!\d|\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)/g;
   let m;
   while ((m = re.exec(text))) {
     const o = ipv4Octets(m[1]);
@@ -54,14 +58,14 @@ function hasEmail(text) {
   while ((m = re.exec(text))) {
     const local = m[1].toLowerCase();
     const domain = m[2].toLowerCase();
-    if (local.endsWith('noreply')) continue;
+    if (local === 'noreply' || local === 'no-reply') continue;
     if (SAFE_EMAIL_DOMAINS.has(domain)) continue;
     return true;
   }
   return false;
 }
 
-const RE_CONTAINER_ID = /\b(?:CT|VM|LXC|VMID)[-_ ]?\d{3,4}\b/i;
+const RE_CONTAINER_ID = /\b(?:CT|VM|LXC|VMID)(?:[-_ ]?|\s*[:=]\s*)\d{3,4}\b/i;
 const RE_VPN =
   /\b(?:tailscal[e]|headscal[e]|wireguar[d]|wg-quic[k]|zerotie[r]|openvp[n]|netbir[d]|ngro[k]|cloudflare[d]|trycloudflar[e]|twingat[e]|localtunne[l]|pingg[y])|cloudflare[ -]tunne[l]|\.ts\.ne[t]\b|\bloca\.l[t]\b|\bfrp[cs]\b/i;
 const TOKEN_PATTERNS = [
@@ -73,7 +77,7 @@ const TOKEN_PATTERNS = [
   /\bAIza[0-9A-Za-z_-]{35}/,
   /\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}/,
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
-  /(?:token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*["']?[A-Za-z0-9_+\/=-]{20,}/i,
+  /(?:token|secret(?:[_-]?key)?|passw(?:or)?d|api[_-]?key|private[_-]?key|access[_-]?key)["']?\s*[:=]\s*["']?[A-Za-z0-9_+\/=-]{20,}/i,
 ];
 
 const GENERAL_RULES = [
@@ -102,45 +106,110 @@ function matchedRules(rules, text) {
   return rules.filter((r) => r.test(text)).map((r) => r.name);
 }
 
-function listTracked(root) {
-  const r = spawnSync('git', ['-C', root, 'ls-files', '-z'], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error('git ls-files failed (not a git repository?)');
-  return r.stdout.toString('utf8').split('\0').filter(Boolean);
+const ZERO_OID = /^0+$/;
+const MAX_BLOB_BYTES = 256 * 1024 * 1024;
+
+function git(root, args, input) {
+  const r = spawnSync('git', ['-C', root, ...args], { input, maxBuffer: 1024 * 1024 * 1024 });
+  if (r.error || r.status !== 0) throw new Error(`git ${args[0]} failed (not a git repository, or unknown revision?)`);
+  return r.stdout;
+}
+
+// Each entry: { path, oid, mode }. Unique by (oid, path).
+function listIndex(root) {
+  const out = git(root, ['ls-files', '-s', '-z']).toString('utf8').split('\0').filter(Boolean);
+  return out.map((rec) => {
+    const tab = rec.indexOf('\t');
+    const [mode, oid] = rec.slice(0, tab).split(' ');
+    return { mode, oid, path: rec.slice(tab + 1) };
+  });
+}
+
+function listCommits(root, rev, excludes, excludeRemote) {
+  for (const v of [rev, ...excludes, excludeRemote].filter(Boolean)) {
+    if (v.startsWith('-')) throw new Error('invalid revision argument');
+  }
+  const args = ['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-m', '-z', '--root', rev];
+  if (excludes.length || excludeRemote) {
+    args.push('--not', ...excludes);
+    if (excludeRemote) args.push(`--remotes=${excludeRemote}/*`);
+  }
+  args.push('--');
+  const toks = git(root, args).toString('utf8').split('\0');
+  const seen = new Set();
+  const entries = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i].replace(/^\s+/, '');
+    if (!t.startsWith(':')) continue;
+    const f = t.slice(1).split(' ');
+    const status = f[4];
+    const file = toks[++i];
+    if (status === undefined || status.startsWith('D') || ZERO_OID.test(f[3])) continue;
+    const key = `${f[3]}\0${file}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ mode: f[1], oid: f[3], path: file });
+  }
+  return entries;
 }
 
 function looksBinary(buf) {
   return buf.subarray(0, 8000).includes(0);
 }
 
-function scan(root, terms) {
+// Read blobs from the object database. Returns Map(oid -> Buffer).
+function readBlobs(root, oids) {
+  const blobs = new Map();
+  for (let i = 0; i < oids.length; i += 200) {
+    const chunk = oids.slice(i, i + 200);
+    const out = git(root, ['cat-file', '--batch'], chunk.join('\n') + '\n');
+    let pos = 0;
+    for (const oid of chunk) {
+      const nl = out.indexOf(0x0a, pos);
+      const head = out.subarray(pos, nl).toString('utf8').split(' ');
+      if (head[1] === 'missing' || head.length < 3) throw new Error('a file version is missing from the object database');
+      const size = Number(head[2]);
+      if (size > MAX_BLOB_BYTES) {
+        blobs.set(oid, null);
+      } else {
+        blobs.set(oid, out.subarray(nl + 1, nl + 1 + size));
+      }
+      pos = nl + 1 + size + 1;
+    }
+  }
+  return blobs;
+}
+
+function scan(root, terms, source = {}) {
   const rules = makeRules(terms);
-  const files = listTracked(root);
+  const entries = source.rev
+    ? listCommits(root, source.rev, source.excludes || [], source.excludeRemote)
+    : listIndex(root);
   const hits = [];
   let scanned = 0;
   let skipped = 0;
   let errors = 0;
-  files.forEach((rel, i) => {
-    const nameRules = matchedRules(rules, rel);
-    const shown = nameRules.length ? `<tracked file #${i + 1}>` : rel;
+  // Index mode can list the same path at several merge stages: dedupe.
+  const uniq = [];
+  const seen = new Set();
+  for (const e of entries) {
+    const k = `${e.oid}\0${e.path}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      uniq.push(e);
+    }
+  }
+  const scannable = uniq.filter((e) => e.mode !== '160000'); // submodule pointers are not file content
+  skipped += uniq.length - scannable.length;
+  const blobs = readBlobs(root, [...new Set(scannable.map((e) => e.oid))]);
+  const contentHits = new Map(); // oid -> [[line, rule]]
+  scannable.forEach((e, i) => {
+    const nameRules = matchedRules(rules, e.path);
+    const shown = nameRules.length ? `<tracked file #${i + 1}>` : e.path;
     for (const rule of nameRules) hits.push(`${shown}: ${rule} (file name)`);
-    const abs = path.join(root, rel);
-    let st;
-    try {
-      st = fs.lstatSync(abs);
-    } catch (e) {
-      if (e.code === 'ENOENT') return; // tracked but deleted in working tree
-      errors++;
-      return;
-    }
-    if (!st.isFile() || st.size > MAX_FILE_BYTES) {
-      skipped++;
-      return;
-    }
-    let buf;
-    try {
-      buf = fs.readFileSync(abs);
-    } catch {
-      errors++;
+    const buf = blobs.get(e.oid);
+    if (buf === null) {
+      errors++; // too large to scan: fail closed
       return;
     }
     if (looksBinary(buf)) {
@@ -148,11 +217,16 @@ function scan(root, terms) {
       return;
     }
     scanned++;
-    buf.toString('utf8').split(/\r?\n/).forEach((line, n) => {
-      for (const rule of matchedRules(rules, line)) hits.push(`${shown}:${n + 1}: ${rule}`);
-    });
+    if (!contentHits.has(e.oid)) {
+      const found = [];
+      buf.toString('utf8').split(/\r?\n/).forEach((line, n) => {
+        for (const rule of matchedRules(rules, line)) found.push([n + 1, rule]);
+      });
+      contentHits.set(e.oid, found);
+    }
+    for (const [line, rule] of contentHits.get(e.oid)) hits.push(`${shown}:${line}: ${rule}`);
   });
-  return { hits, scanned, skipped, errors, total: files.length };
+  return { hits, scanned, skipped, errors, total: uniq.length };
 }
 
 function fail(msg) {
@@ -163,18 +237,37 @@ function fail(msg) {
 function main(argv) {
   let denyFile = null;
   let root = process.cwd();
+  const source = { excludes: [] };
+  const value = (name, i) => {
+    const v = argv[i + 1];
+    if (v === undefined || v === '') fail(`${name} needs a value`);
+    return v;
+  };
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--denylist') denyFile = argv[++i];
-    else if (a.startsWith('--denylist=')) denyFile = a.slice('--denylist='.length);
-    else if (a === '--root') root = argv[++i];
+    let a = argv[i];
+    let inline = null;
+    const eq = a.indexOf('=');
+    if (a.startsWith('--') && eq > 0) {
+      inline = a.slice(eq + 1);
+      a = a.slice(0, eq);
+      if (inline === '') fail(`${a} needs a value`);
+    }
+    const take = () => (inline !== null ? inline : (i++, value(a, i - 1)));
+    if (a === '--denylist') denyFile = take();
+    else if (a === '--root') root = take();
+    else if (a === '--history') source.rev = 'HEAD';
+    else if (a === '--objects') source.rev = take();
+    else if (a === '--exclude') source.excludes.push(take());
+    else if (a === '--exclude-remote') source.excludeRemote = take();
     else if (a === '-h' || a === '--help') {
-      process.stdout.write('usage: scan-sensitive [--denylist <file>] [--root <dir>]\n  env SENSITIVE_DENYLIST: one term per line\n');
+      process.stdout.write(
+        'usage: scan-sensitive [--denylist <file>] [--root <dir>] [--history | --objects <rev> [--exclude <rev>]... [--exclude-remote <name>]]\n' +
+          '  env SENSITIVE_DENYLIST: one term per line\n'
+      );
       return;
-    } else fail(`unknown argument: ${a}`);
+    } else fail(`unknown argument: ${argv[i]}`);
   }
-  if (denyFile === undefined || denyFile === '') fail('--denylist needs a file path');
-  if (root === undefined) fail('--root needs a directory');
+  if ((source.excludes.length || source.excludeRemote) && !source.rev) fail('--exclude needs --objects <rev>');
 
   let terms = [];
   if (denyFile) {
@@ -196,14 +289,14 @@ function main(argv) {
 
   let result;
   try {
-    result = scan(path.resolve(root), terms);
+    result = scan(path.resolve(root), terms, source);
   } catch (e) {
     fail(e.message);
   }
   for (const h of result.hits) process.stdout.write(`${h}\n`);
   process.stdout.write(
-    `scan-sensitive: ${result.total} tracked files (${result.scanned} text scanned, ${result.skipped} skipped), ` +
-      `${terms.length} denylist terms, ${result.hits.length} hits, ${result.errors} read errors\n`
+    `scan-sensitive: ${result.total} file versions (${result.scanned} text scanned, ${result.skipped} skipped), ` +
+      `${terms.length} denylist terms, ${result.hits.length} hits, ${result.errors} unscannable\n`
   );
   if (result.errors > 0) process.exit(2);
   process.exit(result.hits.length > 0 ? 1 : 0);
