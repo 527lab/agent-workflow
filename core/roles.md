@@ -116,6 +116,9 @@ Runs **review line B**, only when the change touches the user interface.
 - Read the Reviewer's conclusion, comments or reports before submitting its
   own.
 - Block a change on pure preference.
+- Push commits to the branch under review, or merge it.
+- Approve a head commit it did not review, or carry an approval over to a new
+  head.
 
 *Why:* aesthetic opinion is cheap to disagree with, so it is only allowed to
 block when the harm is concrete. [`decisions.md#severity`](../docs/decisions.md#severity)

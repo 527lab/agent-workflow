@@ -82,8 +82,8 @@ These never auto-merge, whatever the reviews say. They are sent to the Human
 maintainer as an event and are merged by a person:
 
 - **Rule changes (改規則):** anything that changes this workflow's rules, the
-  review or merge logic, the auto-merge tooling, the checks' configuration, or
-  the repository's protection settings.
+  review or merge logic, the auto-merge tooling, the scripted checks, CI definitions or their
+  configuration, or the repository's protection settings.
 - **Permission changes (改權限):** anything that grants more access, widens an
   allow-list, relaxes a security limit, or adds credentials or keys handling.
 - **Live services (上線服務):** anything in a repository that serves real
@@ -122,7 +122,8 @@ asking "is it done yet?".
 - Events that ring the doorbell: a result is ready, a worker is stuck, a
   verdict arrived, a change was merged, a deployment finished or failed.
 - Two channels: **urgent** (immediate) and **batch** (a digest at fixed times).
-  Urgent: a decision is needed, anything in a live service, a failed
+  Urgent: a decision is needed (except a rule-change change request that
+  reviews found clean, see §4), anything in a live service, a failed
   deployment, a broken workflow, a rejection cap reached, a merge failure.
   Everything else (done, approved, merged, deployed) is batched.
 - Events are de-duplicated: the same event is delivered once.
@@ -138,14 +139,16 @@ an event arrives exactly when something changed. [`decisions.md#doorbell`](../do
 ## 7. Result report format (結果回報格式)
 
 When a worker finishes or is stuck, it writes **one result file, written once,
-in one write**, after the work (and the push and the change request, if any)
-is done. A reader or watcher therefore never sees a half-written file.
+in one atomic write** (write a temporary file, then rename it over the
+final name), after the work (and the push and the change request, if any) is
+done. A reader or watcher therefore never sees a half-written file.
 
 1. **Line 1:** exactly `完成` (done) or `要決策` (needs a decision).
 2. **Lines 1–5:** a summary a person can act on without reading further.
 3. **From line 6:** machine-readable metadata lines (`key: value`): the stage
-   (for example `pr-open`) and the change request link. Only known keys, only
-   fixed values.
+   (for example `pr-open`) and the change request link. Only known keys; enumerated fields (such
+   as the stage) take fixed values, and link fields are validated against a
+   fixed format.
 4. A **key points** section: file tree, results of the sensitive-data checks
    (rule names and counts only, never the matched content), any rule loosened
    (itemised, or "none"), test and CI results, the head commit, and anything

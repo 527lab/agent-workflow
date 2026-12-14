@@ -9,7 +9,7 @@ here.
 | --- | --- |
 | [roles.md](roles.md) | Who does what, and what each role must not do |
 | [workflow.md](workflow.md) | The path of one change, from issue to merge |
-| [rules.md](rules.md) | Severity scale, slots, auto-merge conditions, always-human changes, fail-closed, event notification, result format |
+| [rules.md](rules.md) | Severity scale, slots, auto-merge conditions, always-human changes, fail-closed, event notification, result format, sensitive data |
 
 Suggested order: `roles.md` → `workflow.md` → `rules.md`. Every rule ends in a
 one-line *Why* and links to its long-form reasoning in

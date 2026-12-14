@@ -14,7 +14,7 @@ product that happens to fill them.
 | Layer | Contains | How to read it |
 | --- | --- | --- |
 | [`core/`](core/README.md) | General rules, written with roles only | Start here. [Roles](core/roles.md), then the [workflow](core/workflow.md), then the [rules](core/rules.md). |
-| [`profiles/`](profiles/david/README.md) | One person's or team's concrete choices: which party fills which role, preferences, overrides | Read after `core/`. A profile may add detail or tighten a rule; it may not loosen a `core/` rule. |
+| `profiles/` (e.g. [`profiles/david`](profiles/david/README.md)) | One person's or team's concrete choices: which party fills which role, preferences, overrides | Read after `core/`. A profile may add detail or tighten a rule; it may not loosen a `core/` rule. |
 
 Reading rule: `core/` says **what must hold**; a profile says **who and how**.
 When the two disagree, `core/` wins. Long-form reasoning for each rule is kept
@@ -36,9 +36,7 @@ flowchart TD
     DEV --> G1{"Gate 1: scripts<br/>lint, tests, security scans<br/>腳本先行"}
     G1 -- red --> DEV
     G1 -- green --> PR["Push and open change request<br/>closes the issue"]
-    PR --> EXC{"Always human-reviewed?<br/>rules, permissions,<br/>live service"}
-    EXC -- yes --> HUMAN["Human maintainer reviews<br/>交人審"]
-    EXC -- no --> UI{"Touches the<br/>user interface?"}
+    PR --> UI{"Touches the<br/>user interface?"}
     UI -- no --> LA["Line A: logic,<br/>correctness, security"]
     UI -- yes --> LA
     UI -- yes --> LB["Line B: UI/UX<br/>aesthetics, usability"]
@@ -46,14 +44,17 @@ flowchart TD
     LB --> JOIN
     JOIN -- "no: findings sent back" --> DEV
     JOIN -- "rework cap reached<br/>or anything unclear" --> HUMAN
-    JOIN -- yes --> AUTO{"All auto-merge<br/>conditions hold?<br/>any doubt = no"}
+    JOIN -- yes --> EXC{"Always human-reviewed?<br/>rules, permissions,<br/>live service"}
+    EXC -- yes --> HUMAN["Human maintainer decides<br/>交人審"]
+    EXC -- no --> AUTO{"All auto-merge<br/>conditions hold?<br/>any doubt = no"}
     AUTO -- no --> HUMAN
     AUTO -- yes --> MERGE["Merge pinned to the<br/>reviewed head commit<br/>釘住審查過的 head"]
     HUMAN -- "changes requested" --> DEV
     HUMAN -- approved --> HMERGE["Human merges"]
-    MERGE --> DEPLOY["Deploy if applicable<br/>then audit record"]
-    HMERGE --> DEPLOY
-    DEPLOY --> DONE["Slot released,<br/>result and doorbell event<br/>門鈴"]
+    MERGE --> AUDIT["Record merge audit"]
+    HMERGE --> AUDIT
+    AUDIT --> DEPLOY["Deploy if applicable"]
+    DEPLOY --> DONE["Slot released,<br/>completion event<br/>門鈴"]
 ```
 
 Reading the diagram:
@@ -61,8 +62,9 @@ Reading the diagram:
 - **Rework loop:** any Blocker or Major returns the change to the same
   Developer on the same branch and change request. After the fix, Gate 1 and
   every required line run again on the new head. Old approvals never carry over.
-- **Exit to a person:** always-human changes, a reached rework cap, and any
-  unclear state all end at the Human maintainer. The default is "no" (fail-closed).
+- **Exit to a person:** always-human changes go through both review lines first
+  and are then merged by a person whatever the verdicts say; a reached rework
+  cap and any unclear state also end at the Human maintainer. The default is "no" (fail-closed).
 - **Independence:** lines A and B never see each other's conclusions.
 
 ## CI / Contributing
