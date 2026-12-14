@@ -1,0 +1,5 @@
+# Default gitleaks rules only. Do not add an allowlist here: fix the finding instead.
+title = "agent-workflow"
+
+[extend]
+useDefault = true

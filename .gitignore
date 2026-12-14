@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+# private denylist files must never be committed
+*denylist*.txt
+# local tooling
+.claude/
+RESULT_*.md
+*.log
