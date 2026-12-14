@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Pre-push check: gitleaks (full history) + scan-sensitive (with private denylist).
+# Fails closed: a missing tool or missing denylist blocks the push.
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-push: gitleaks not found in PATH (install it; see scripts/README.md)" >&2
+  exit 1
+fi
+
+echo "pre-push: gitleaks (full history)"
+gitleaks git --redact --no-banner .
+
+# Denylist: env SENSITIVE_DENYLIST (one term per line) or a file.
+deny_file="${SENSITIVE_DENYLIST_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-workflow/denylist.txt}"
+args=()
+if [ -z "${SENSITIVE_DENYLIST:-}" ]; then
+  if [ ! -r "$deny_file" ]; then
+    echo "pre-push: no private denylist (set SENSITIVE_DENYLIST or SENSITIVE_DENYLIST_FILE); refusing to push" >&2
+    exit 1
+  fi
+  args=(--denylist "$deny_file")
+fi
+
+echo "pre-push: scan-sensitive"
+node scripts/scan-sensitive "${args[@]}"
