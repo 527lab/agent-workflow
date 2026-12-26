@@ -79,4 +79,4 @@ if it is missing or empty the job fails. Because a pull request runs its own
 copy of the workflow and scanner, changes to `.github/**` and `scripts/**`
 need a human review before merge.
 
-While the repository is private the jobs run on a self-hosted runner (`[self-hosted, Linux]`); change `runs-on` back to `ubuntu-latest` before the repository goes public (a self-hosted runner must not serve a public repository).
+The jobs run on GitHub-hosted runners (`ubuntu-latest`); a self-hosted runner must not serve a public repository.
